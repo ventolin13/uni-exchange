@@ -1,10 +1,35 @@
 # uni-exchange
 
-Стратегия выставляет лимитную заявку одним вызовом: биржа, аккаунт, инструмент, направление, цена и количество. Она получает состояние заявки, отдельные исполнения и актуальную позицию через тот же интерфейс. Для новой CEX или DEX с книгой заявок достаточно подключить биржевой клиент к общему слою обработки заявок, сверки и хранения.
+## Предыстория: зачем нужен единый доступ к биржам
 
-Подход основан на Telebot: `IExchangeRestPrivate` отвечает за запросы, `IExchangeWssPrivate` — за приватные подписки. Сессии изолированы по аккаунтам. Этот README содержит описание и полную спецификацию на Python. Публичные котировки и стратегия ценообразования за пределами документа.
+Для стратегии покупка или продажа — одна и та же операция на любой площадке. Но биржи по-разному называют инструменты и идентификаторы, задают шаг цены и объёма, подтверждают отмену и сообщают о частичных исполнениях. Если эти различия попадают в стратегию, для каждой новой биржи приходится заново писать обработку заявок, сделок и позиций.
 
-## 1. Полный список интерфейсов
+`uni-exchange` выносит эти различия в биржевые клиенты. Стратегия передаёт команду в одном формате и читает состояние через тот же интерфейс. При подключении новой CEX или DEX с книгой заявок меняется клиент площадки; правила обработки исполнений и восстановления после сбоев остаются общими.
+
+### Что передаёт стратегия
+
+| Поле | Выставление | Отмена |
+|---|---|---|
+| Название биржи — `exchange` | Да | Да |
+| Клиентский ID заявки — `client_order_id` | Задаёт инициатор до отправки | ID отменяемой заявки; если он неизвестен, используется `venue_order_id` |
+| Действие — `action` | `place` | `cancel` |
+| Направление — `side` | `buy` или `sell` | Не требуется |
+| Цена — `price` | В USD для `limit`; у `market` цены нет | Не требуется |
+| Количество — `quantity` | В единицах инструмента | Отменяется весь неисполненный остаток заявки |
+| Тип — `order_type` | `limit` или `market` | Не требуется |
+| Срок действия — `time_in_force` | `gtc`, `ioc` или `fok`, если поддерживается | Не требуется |
+
+`client_id` выбирает торговый аккаунт, `symbol` — инструмент. В отличие от `client_order_id`, идентификатор `cancel_id` относится к самой команде отмены и позволяет распознать её повтор.
+
+### Как узнаём, что произошло
+
+1. **REST/RPC** отправляет команды и подтверждает их приём. Приём заявки и её исполнение — разные события.
+2. **Приватный WebSocket** передаёт обновления заявок, отдельные сделки и изменения позиции. Общий слой приводит их к единой модели.
+3. **REST страхует поток**: даёт начальный снимок, сверяет спорные состояния и восстанавливает пропущенные исполнения после переподключения. Если потока нет, работает периодический опрос.
+
+В Telebot этот подход уже разделён между `IExchangeRestPrivate` и `IExchangeWssPrivate`. Ниже — контракты для реализации на Python. Публичный стакан, рыночные котировки и расчёт цены заявки не входят в этот интерфейс.
+
+## 1. Что нужно реализовать
 
 | Интерфейс | Кто реализует | Ответственность |
 |---|---|---|
@@ -14,7 +39,9 @@
 | `AccountSync` | Общий слой | Начальный снимок, события, сверка после сбоя, периодический опрос |
 | `TradingStore` | Общий слой хранения | Идемпотентность команд, дедупликация исполнений, заявки и позиции |
 
-Контракты объявлены через `Protocol`: существующие клиенты можно передавать напрямую, если их методы совпадают. На каждый `(exchange, client_id)` настраиваются обязательный `ExchangeRequestClient` и, если площадка даёт приватные события, отдельный `AccountStream`. Общий слой связывает их по аккаунту. Без потока работает периодический опрос. Все вызовы синхронные; у сетевых операций и чтения потока есть конечные таймауты.
+- **На каждую площадку:** `ExchangeRequestClient` и, при наличии приватной подписки, `AccountStream`. Оба привязаны к одному `(exchange, client_id)`.
+- **Один раз на проект:** `TradingService`, `AccountSync` и `TradingStore`.
+- Интерфейсы описаны через `Protocol`: существующий клиент можно передать напрямую, если его методы соответствуют контракту. Вызовы синхронные; сетевые операции и чтение потока имеют конечные таймауты.
 
 ## 2. Общие типы
 
@@ -40,7 +67,7 @@ DataStatus = Literal["unavailable", "stale", "fresh"]
 @dataclass(frozen=True, slots=True)
 class Account:
     exchange: str
-    client_id: str
+    client_id: str  # Selects the trading account, not an order.
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,11 +87,10 @@ class Instrument:
     symbol: str
     venue_symbol: str
     quantity_unit: Literal["base_asset", "contracts"]
-    quote_asset: str
-    price_tick: Decimal
+    price_tick: Decimal  # USD per unit of the base asset.
     quantity_step: Decimal
     min_quantity: Decimal
-    min_notional: Decimal | None
+    min_notional_usd: Decimal | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +99,7 @@ class NewOrder:
     symbol: str
     side: Side
     quantity: Decimal
-    client_order_id: UUID  # Ключ выставления задаёт инициатор.
+    client_order_id: UUID  # The caller assigns this ID before sending.
     created_at: datetime
     price: Decimal | None
     order_type: OrderType = "limit"
@@ -81,13 +107,14 @@ class NewOrder:
     position_leg: PositionLeg = "net"
     post_only: bool = False
     reduce_only: bool = False
+    action: Literal["place"] = "place"
 
 
 @dataclass(frozen=True, slots=True)
 class OrderRef:
     account: Account
     symbol: str
-    # Должен быть известен хотя бы один идентификатор.
+    # At least one order identifier must be known.
     client_order_id: UUID | None
     venue_order_id: str | None
 
@@ -95,8 +122,12 @@ class OrderRef:
 @dataclass(frozen=True, slots=True)
 class CancelOrder:
     order: OrderRef
-    cancel_id: UUID
+    cancel_id: UUID  # Deduplicates the cancel command, not the order.
     created_at: datetime
+    action: Literal["cancel"] = "cancel"
+
+
+OrderCommand = NewOrder | CancelOrder
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,15 +144,16 @@ class Order:
     order_type: OrderType
     price: Decimal | None
     quantity: Decimal
-    filled_quantity: Decimal  # Суммарное исполнение по заявке.
+    filled_quantity: Decimal  # Cumulative quantity filled on this order.
     status: OrderStatus
     observed_at: datetime
+    source_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Fill:
     order: OrderRef
-    execution_id: str  # Один и тот же ID в потоке и истории.
+    execution_id: str  # Stable across the private stream and fill history.
     side: Side
     price: Decimal
     quantity: Decimal
@@ -150,6 +182,7 @@ class PositionSnapshot:
     account: Account
     observed_at: datetime
     positions: tuple[Position, ...]
+    source_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +190,7 @@ class BalanceSnapshot:
     account: Account
     observed_at: datetime
     balances: tuple[AssetBalance, ...]
+    source_version: int | None = None
 
 
 ExposureSnapshot = PositionSnapshot | BalanceSnapshot
@@ -177,11 +211,13 @@ class FillPage:
 @dataclass(frozen=True, slots=True)
 class OrderChanged:
     order: OrderRef
+    snapshot: Order | None = None  # None if the event only signals a change.
 
 
 @dataclass(frozen=True, slots=True)
 class ExposureChanged:
     account: Account
+    snapshot: ExposureSnapshot | None = None  # Only full account snapshots.
 
 
 AccountEvent = OrderChanged | ExposureChanged | Fill
@@ -196,11 +232,25 @@ class TradingError(Exception):
     retry_after_s: float | None
 ```
 
-- `client_id` — торговый аккаунт, `client_order_id` — ID одной заявки, `execution_id` — ID одного исполнения. В `OrderRef` требуется хотя бы один ID заявки; при наличии обоих они должны указывать на одну заявку. У внешних заявок внутренний ID может отсутствовать.
-- `symbol` — единое имя инструмента, `venue_symbol` — его имя у площадки. `price` и `average_entry_price` выражены в валюте котирования на единицу базового актива; `quantity`, `filled_quantity` и `signed_quantity` — в `quantity_unit` инструмента. Для контрактов проверка `min_notional` использует спецификацию площадки: `price × quantity` не всегда равно номиналу. Для spot `total` и `available` выражены в единицах `asset`. `min_notional` — в `quote_asset`; `None` означает, что правило не опубликовано, и не отменяет проверку площадки.
-- Цена и количество заявки/сделки — положительные конечные `Decimal`. `filled_quantity` может быть нулём. Биржевой клиент отклоняет несовместимую цену или объём до отправки, ничего молча не округляет. Для `limit` обязательна цена; при `time_in_force=None` используется `gtc`, если поддерживается. Для `market` цена и `time_in_force` должны быть `None`; `post_only` допустим только для лимитной заявки. Неподдерживаемые параметры дают явный отказ. Возможности конкретного аккаунта/инструмента проверяются до отправки.
-- Позиция уникальна по `(account, symbol, leg)`: положительное значение — лонг, отрицательное — шорт. В hedge-режиме ноги хранятся отдельно. Для spot возвращаем остатки активов: из них нельзя вывести позицию по конкретной торговой паре или её среднюю цену. `average_entry_price`, `available` и комиссия могут отсутствовать; `fee` и `fee_asset` передаются вместе или оба равны `None`.
-- Все даты — UTC со смещением; `observed_at` — момент наблюдения состояния, `executed_at` — время исполнения площадки. При передаче по сети время сериализуется в RFC 3339, `Decimal` — строкой. Версия формата — `1`; совместимые изменения добавляют только необязательные поля.
+### Идентификаторы
+
+- `client_order_id` известен до отправки. `venue_order_id` появляется, когда биржа вернула действительный ID. Храним соответствие между ними, включая ID, фактически переданный площадке, если его пришлось преобразовать.
+- `OrderRef` требует хотя бы один из этих ID. Если переданы оба, они должны указывать на одну заявку. У заявок, выставленных вне системы, внутреннего ID может не быть.
+- `execution_id` относится к отдельной сделке. У одной заявки может быть несколько исполнений.
+
+### Единицы и проверка заявки
+
+- `symbol` — единое имя инструмента, `venue_symbol` — имя в API площадки. `price`, `price_tick` и `average_entry_price` считаются в USD на единицу базового актива; отдельное поле валюты цены не передаётся.
+- `quantity`, `filled_quantity` и `signed_quantity` выражены в `quantity_unit`: единицах базового актива или контрактах. Для контрактов проверка `min_notional_usd` учитывает спецификацию инструмента; `price × quantity` не всегда равно номиналу. `min_notional_usd=None` означает, что минимум неизвестен, а не что его нет.
+- Цена и количество — положительные конечные `Decimal`; `filled_quantity` может быть нулём. Клиент проверяет шаги и минимумы до отправки и явно отклоняет неподдерживаемые значения, вместо того чтобы молча округлять их.
+- Для `limit` обязательна цена; при отсутствии `time_in_force` по умолчанию используется `gtc`, если площадка его поддерживает. `ioc` исполняет доступную часть сразу и отменяет остаток, `fok` требует немедленного исполнения всего объёма. Для `market` цена и `time_in_force` должны быть `None`. `post_only` допустим только для лимитной заявки.
+- `signed_quantity > 0` означает лонг, `< 0` — шорт. Ключ позиции — `(account, symbol, leg)`; в режиме хеджирования длинная и короткая ноги учитываются отдельно. Для спота возвращаются остатки по `asset`, из которых нельзя вывести среднюю цену входа по паре. `fee` и `fee_asset` передаются вместе или оба отсутствуют.
+
+### Время и версии
+
+- `observed_at` — время наблюдения состояния, `executed_at` — время исполнения на площадке. Даты в UTC; при передаче по сети даты сериализуются в RFC 3339, `Decimal` — строками.
+- `source_version` заполняется только при наличии версии от площадки, сопоставимой для той же заявки или снимка аккаунта. Локальное время получения не используется для определения порядка биржевых обновлений.
+- Версия формата — `1`; обратно совместимые изменения добавляют только необязательные поля.
 
 ## 3. REST/RPC и WebSocket: отдельные контракты
 
@@ -209,38 +259,38 @@ class AccountStream(Protocol):
     @property
     def account(self) -> Account: ...
 
-    # Подключается и возвращается после готовности приватной подписки.
+    # Return only after the private subscription is ready.
     def connect(self, *, timeout_s: float) -> None: ...
 
-    # None — за время ожидания не пришло событий; обрыв — ошибка.
+    # Return None on an idle timeout; raise on disconnect or a detected gap.
     def read(self, *, timeout_s: float) -> AccountEvent | None: ...
 
-    # Закрывает только поток; после этого можно снова вызвать connect.
+    # Close only the stream. The same instance can reconnect.
     def close(self) -> None: ...
 
 
 class ExchangeRequestClient(Protocol):
-    # Экземпляр обслуживает ровно один аккаунт.
+    # Bind this client to a single trading account.
     @property
     def account(self) -> Account: ...
 
     def capabilities(self, symbol: str) -> Capabilities: ...
     def get_instrument(self, symbol: str) -> Instrument: ...
 
-    # Результат отправки команды, а не итоговый статус заявки.
+    # Return the command outcome, not the final order status.
     def place_order(self, request: NewOrder) -> CommandResult: ...
     def cancel_order(self, request: CancelOrder) -> CommandResult: ...
 
-    # get_order читает и закрытые заявки, list_open_orders — только открытые.
+    # get_order can read closed orders; list_open_orders returns live orders only.
     def get_order(self, ref: OrderRef) -> Order | None: ...
     def list_open_orders(self) -> tuple[Order, ...]: ...
 
-    # История пригодна для восстановления после разрыва потока.
+    # Paginate fill history for recovery after a stream gap.
     def list_fills(
         self, *, since: datetime, until: datetime, cursor: str | None = None
     ) -> FillPage: ...
 
-    # Полный снимок позиций или остатков аккаунта.
+    # Return a complete snapshot of positions or asset balances.
     def get_exposure(self) -> ExposureSnapshot: ...
 
     def close(self) -> None: ...
@@ -249,43 +299,42 @@ class ExchangeRequestClient(Protocol):
 | Метод | Обязательное поведение |
 |---|---|
 | `capabilities`, `get_instrument` | Указать поддерживаемые типы и флаги, сопоставить инструмент, вернуть шаги и минимумы. `idempotent_place=True` только при гарантии площадки для повторной отправки с тем же ключом в её области действия и сроке хранения. |
-| `place_order` | Сопоставить тип, направление, флаги, количество и ID; вернуть `accepted` при подтверждённом приёме, `rejected` при явном отказе или `unknown`, если запрос мог дойти, но результат неизвестен. Сохранить доступную связь внутреннего и биржевого ID. |
-| `cancel_order` | Передать отмену адресно по `OrderRef`. Принятие отмены ещё не означает `canceled`; заявка может исполниться до подтверждения отмены. Повторять отправку отмены только при гарантии площадки. |
-| `get_order` | Читать в том числе закрытые заявки. `None` означает, что площадка не нашла заявку по поддерживаемому ID; это не доказывает её отсутствие после таймаута отправки. Неподдерживаемый поиск и ошибки связи возвращаются ошибкой. |
-| `list_open_orders` | Вернуть полный наблюдаемый список открытых заявок аккаунта, включая частично исполненные. При неполном ответе вернуть ошибку; исчезновение из списка требует отдельного `get_order`. |
-| `list_fills` | Полуинтервал `[since, until)` в UTC, непрозрачный курсор, те же границы при переходе между страницами; `next_cursor=None` означает конец выборки. Нельзя молча пропускать недоступную историю. ID исполнения должен быть стабилен между потоком и историей в рамках аккаунта и инструмента. |
-| `get_exposure` | Вернуть полный авторитетный снимок открытых позиций либо остатков аккаунта. Пустой успешный снимок означает отсутствие позиций/остатков; таймаут или неполный снимок — ошибка. |
-| `AccountStream.connect` | Открыть соединение и приватную подписку. При переподключении восстановить подписку; догрузку истории выполняет `AccountSync` через REST/RPC. |
-| `AccountStream.read` | `None` означает отсутствие события за `timeout_s`. Обрыв или обнаруженный пропуск сообщается ошибкой. `OrderChanged` и `ExposureChanged` сигнализируют о необходимости перечитать состояние; `Fill` передаёт факт исполнения. |
+| `place_order` | Преобразовать запрос в формат площадки и вернуть исход команды: `accepted`, `rejected` или `unknown`. Передать все известные ID в `CommandResult.order`. |
+| `cancel_order` | Отменить заявку по `OrderRef`. Статус `canceled` устанавливается по состоянию заявки: до подтверждения отмены могут прийти исполнения. |
+| `get_order` | Читать в том числе закрытые заявки. `None` означает, что биржа не нашла заявку по поддерживаемому ID. Неподдерживаемый поиск и сбой связи — ошибки. |
+| `list_open_orders` | Вернуть полный список активных заявок аккаунта, включая частично исполненные. Если заявка исчезла из списка, её итог проверяется через `get_order`. |
+| `list_fills` | Вернуть страницу исполнений за `[since, until)` в UTC. Границы окна неизменны между страницами. `next_cursor=None` означает конец выборки. |
+| `get_exposure` | Вернуть полный снимок открытых позиций или остатков. Пустой успешный снимок означает их отсутствие; таймаут или неполный ответ — ошибка. |
+| `AccountStream.connect` | Открыть соединение и приватную подписку. После переподключения догрузку истории выполняет `AccountSync` через REST/RPC. |
+| `AccountStream.read` | Возвращать нормализованные обновления `OrderChanged`, `ExposureChanged` и отдельные исполнения `Fill`. `None` означает, что за `timeout_s` событий не было. |
 | `close` | Повторный вызов безопасен. Каждый клиент закрывает только свои ресурсы; закрытие WebSocket не закрывает REST/RPC-клиент. |
 
-Оба клиента привязаны к одному аккаунту; несовпадение аккаунтов — ошибка конфигурации. Учётные данные не входят в торговый запрос. Поток не выставляет и не отменяет заявки. Если подписке нужен токен, получаемый запросом, это внутренняя зависимость реализации потока.
-
-Ошибки чтения и потока поднимаются как `TradingError` с `code`; при `rate_limited` `retry_after_s` — доступное время ожидания в секундах или `None`. Отказ мутирующей команды возвращается в `CommandResult.reason`; таймаут после возможной отправки — `unknown`. Клиент не превращает ошибки связи в пустой список и не повторяет неоднозначную отправку сам.
+- **Изоляция.** Несовпадение аккаунтов REST/RPC-клиента и потока — ошибка конфигурации. Учётные данные не входят в торговый запрос. Если приватной подписке нужен токен, полученный отдельным запросом, за это отвечает её клиент.
+- **Ошибки чтения.** `TradingError.code` отличает, среди прочего, потерю связи, пропуск в потоке и недоступную историю. Для `rate_limited` `retry_after_s` содержит время ожидания в секундах, если площадка его сообщила. Пустой результат допустим только при успешном чтении.
+- **Неоднозначная отправка.** `accepted` означает подтверждённый приём команды, `rejected` — явный отказ. Если запрос мог дойти, но ответ потерялся, возвращается `unknown`. Клиент не отправляет команду повторно сам.
 
 ## 4. Что реализуется один раз для всех площадок
 
 ```python
 class TradingService(Protocol):
-    # Проверяет запрос и сохраняет идемпотентный результат команды.
-    def place_order(self, request: NewOrder) -> CommandResult: ...
-    def cancel_order(self, request: CancelOrder) -> CommandResult: ...
+    # Submit either a place or a cancel command using its idempotency key.
+    def submit(self, command: OrderCommand) -> CommandResult: ...
 
-    # Возвращает последнее подтверждённое и сохранённое состояние.
+    # Read the last confirmed state saved by the account processor.
     def get_order(self, ref: OrderRef) -> Order | None: ...
     def list_open_orders(self, account: Account) -> tuple[Order, ...]: ...
     def list_fills(
         self, account: Account, *, since: datetime, until: datetime
     ) -> tuple[Fill, ...]: ...
-    # Возвращает снимок вместе с признаком его актуальности.
+    # Return the account snapshot together with its freshness status.
     def get_exposure(self, account: Account, *, max_age_s: float) -> ExposureView: ...
 
 
 class AccountSync(Protocol):
-    # Сверка при старте, по расписанию и после переподключения.
+    # Reconcile on startup, periodically, and after reconnecting.
     def reconcile(self, account: Account) -> None: ...
 
-    # Обрабатывает нормализованное событие приватного потока.
+    # Apply a normalized event from the private stream.
     def handle_event(self, account: Account, event: AccountEvent) -> None: ...
 
 
@@ -296,61 +345,82 @@ class CommandClaim:
 
 
 class TradingStore(Protocol):
-    # Атомарно резервирует ключ: команду получает один обработчик.
-    def claim_command(self, command: NewOrder | CancelOrder) -> CommandClaim: ...
+    # Claim the key atomically so only one caller owns the send.
+    def claim_command(self, command: OrderCommand) -> CommandClaim: ...
     def save_command_result(
-        self, command: NewOrder | CancelOrder, result: CommandResult
+        self, command: OrderCommand, result: CommandResult
     ) -> None: ...
     def list_unresolved_commands(
         self, account: Account
-    ) -> tuple[NewOrder | CancelOrder, ...]: ...
+    ) -> tuple[OrderCommand, ...]: ...
     def save_order(self, order: Order) -> None: ...
     def get_order(self, ref: OrderRef) -> Order | None: ...
     def list_open_orders(self, account: Account) -> tuple[Order, ...]: ...
-    # True только для нового исполнения; снимок при этом становится stale.
+    # Mark exposure stale atomically only when a new fill is inserted.
     def save_fill(self, fill: Fill) -> bool: ...
     def list_fills(
         self, account: Account, *, since: datetime, until: datetime
     ) -> tuple[Fill, ...]: ...
-    # Граница продвигается только после сохранения всех страниц окна.
+    # Advance only after every page in the time window has been persisted.
     def get_fill_checkpoint(self, account: Account) -> datetime | None: ...
     def advance_fill_checkpoint(self, account: Account, until: datetime) -> None: ...
-    # Атомарно заменяет авторитетный снимок аккаунта целиком.
+    # Replace the entire account snapshot atomically.
     def save_exposure(self, snapshot: ExposureSnapshot) -> None: ...
     def mark_exposure_stale(self, account: Account) -> None: ...
     def get_exposure(self, account: Account) -> ExposureView: ...
 ```
 
-### Заявка: от вызова до статуса
+### Пример: выставить лимитную заявку
 
-Пример вызова из стратегии (`client_order_id` и `created_at` созданы инициатором):
+Инициатор создаёт `client_order_id` и `created_at` до первого вызова и сохраняет их для сверки.
 
 ```python
-result = trading.place_order(
+result = trading.submit(
     NewOrder(
         account=Account(exchange="grvt", client_id="account-42"),
         symbol="ETH-PERP",
+        action="place",
         side="buy",
         price=Decimal("1558.92"),
         quantity=Decimal("0.019"),
+        order_type="limit",
+        time_in_force="gtc",
         client_order_id=client_order_id,
         created_at=created_at,
     )
 )
 ```
 
-1. `TradingService` проверяет доступ вызывающего к аккаунту, получает инструмент через биржевой клиент и атомарно резервирует команду в `TradingStore`. Ключ выставления — `(account, client_order_id)`, ключ отмены — `(account, cancel_id)`. Инициатор создаёт ключ и при повторе сохраняет исходные поля, включая `created_at`. Тот же ключ с другими данными — конфликт.
-2. `claim_command` только одному обработчику возвращает `acquired=True`. Остальным возвращает сохранённый результат либо `acquired=False, result=None`, если исход ещё не известен. После сбоя между отправкой и сохранением результата резерв остаётся; восстановление сначала ищет заявку/статус на площадке. Если подтверждённого способа поиска или безопасного повтора нет, возвращаем `unknown` до сверки. Новый ключ автоматически не создаём.
-3. `CommandResult` сообщает исход команды, `Order.status` — состояние заявки. Связь между внутренним и биржевым ID хранится после рестарта, включая соответствие переданному площадке ID, если его формат был преобразован. Первый наблюдаемый статус может быть уже терминальным. `open` переходит в `partially_filled`, `filled`, `canceled` или `expired`; `partially_filled` может обновляться и завершаться `filled`, `canceled` или `expired`. `rejected` — явный отказ до открытия. Терминальный статус не откатывается запоздавшим событием; расхождение подтверждается отдельной сверкой. `filled_quantity` не убывает; у отменённой или истёкшей заявки могут быть исполнения. Данные заявки не заменяют реестр сделок и не создают синтетические `Fill`.
+Для отмены тот же `submit` принимает `CancelOrder(action="cancel", order=result.order, cancel_id=cancel_id, created_at=cancel_created_at)`.
 
-### События, восстановление и позиции
+### Команды и статусы заявок
 
-1. **Один обработчик состояния на аккаунт.** После готовности подписки входящие события буферизуются на время сверки через REST/RPC. Затем обработчик применяет события: `OrderChanged` запускает `get_order`, `ExposureChanged` — обновление снимка. Повторные уведомления можно объединять по заявке или аккаунту. При обрыве WebSocket данные помечаются устаревшими, запросы и отмена по REST/RPC остаются доступны. После переподключения повторяем сверку; без потока используем периодический опрос. Команды могут исполняться параллельно, но записи состояния заявки проходят через того же обработчика.
-2. **Исполнения сохраняются поштучно.** `save_fill` атомарно добавляет исполнение по `(account, symbol, execution_id)`, возвращает `True` только для новой записи и в той же операции помечает снимок аккаунта устаревшим. Повтор события ничего не прибавляет. Если для того же ключа меняются цена, сторона или количество, это расхождение, требующее сверки.
-3. **Восстановление.** Сверяем локально открытые и неподтверждённые заявки с площадкой, читаем историю страницами от сохранённой границы с настраиваемым перекрытием, сохраняем исполнения и только после полного окна продвигаем границу. `None` у границы означает первый запуск: старт истории задаётся конфигурацией. При `history_gap` границу не передвигаем и явно сообщаем о неполной истории.
-4. **Позиция берётся из снимка площадки.** После нового `Fill` перечитываем `get_exposure`; на уже полученный снимок объём сделки повторно не накладываем. `save_exposure` атомарно заменяет снимок аккаунта. События, полученные во время чтения, обрабатываются следом и при необходимости вызывают повторное чтение. Если источник сообщает, что снимок предшествует уже известному исполнению, сохраняем `stale` до сверки. При разрыве связи или недоступности чтения старый снимок остаётся `stale`; до первого успешного снимка возвращается `unavailable`. `TradingService` также возвращает `stale`, если истёк `max_age_s`. `fresh` означает свежий успешно полученный снимок, а не гарантию наблюдения всех сделок вплоть до текущей миллисекунды.
+1. **До отправки.** `TradingService` проверяет доступ к аккаунту и атомарно резервирует команду в `TradingStore`. Ключ выставления — `(account, client_order_id)`, ключ отмены — `(account, cancel_id)`. Повтор той же команды сохраняет ключ и все исходные поля; другой запрос под тем же ключом — конфликт.
+2. **При повторе или сбое.** `claim_command` даёт право отправки одному обработчику. Остальные получают сохранённый результат или признак, что ответ ещё неизвестен. Если процесс остановился между отправкой и записью результата, резерв остаётся. Сначала ищем заявку на площадке; повторяем отправку только при гарантии идемпотентности. Иначе оставляем `unknown` до сверки.
+3. **После отправки.** `CommandResult` описывает исход команды, `Order.status` — состояние самой заявки. Даже после приёма отмены заявка может успеть исполниться.
 
-Пример: исполнение покупки разбито на `0.010` и `0.009 ETH`. В истории остаются два `Fill`, у заявки `filled_quantity=0.019`, статус — `filled`. Если второе событие пришло повторно после переподключения, оно не меняет ни историю, ни позицию. Позиция отражает снимок аккаунта, включая сделки, сделанные вне этой стратегии.
+| Наблюдаемый статус | Возможный переход |
+|---|---|
+| `open` | `partially_filled`, `filled`, `canceled`, `expired` |
+| `partially_filled` | Новое исполнение с тем же статусом либо `filled`, `canceled`, `expired` |
+| `filled`, `canceled`, `expired`, `rejected` | Терминальный статус. `rejected` — явный отказ до открытия. |
+
+Первое полученное обновление может уже быть терминальным. Запоздалое событие не возвращает заявку в более ранний статус; противоречие проверяется через REST. `filled_quantity` не уменьшается и может быть ненулевым даже у отменённой заявки. Обновление `Order` не создаёт синтетические сделки: `Fill` приходят из потока или истории исполнений.
+
+### Обработка WebSocket и сверка через REST
+
+1. **Старт.** Открываем приватную подписку и временно буферизуем события. Через REST/RPC получаем открытые заявки, исполнения и снимок аккаунта. Затем обрабатываем буфер. Состояние одного аккаунта записывает один обработчик, чтобы снимок и события не перезаписывали друг друга параллельно.
+2. **Рабочий поток.** `Fill` записывается сразу. `OrderChanged` и `ExposureChanged` могут содержать полный снимок либо только уведомление. Полный снимок применяется напрямую, если его версия сопоставима и новее сохранённой. При отсутствии снимка или сопоставимой версии перечитываем затронутую заявку либо позицию через REST/RPC. Совпадающие уведомления можно объединять в один запрос.
+3. **Обрыв.** Помечаем снимок аккаунта как `stale`; REST/RPC продолжает обслуживать команды и опрос. После восстановления подписки сверяем открытые и неопределённые заявки, дочитываем историю с последней сохранённой границы с перекрытием и обновляем снимок. При `history_gap` не продвигаем границу за пропуск и явно сообщаем о неполной истории.
+4. **Площадки без потока.** Выполняем ту же сверку периодически через REST/RPC.
+
+### Как считаем исполнения и отслеживаем позицию
+
+- `save_fill` вставляет сделку по ключу `(account, symbol, execution_id)`. Только новая сделка возвращает `True` и помечает предыдущий снимок аккаунта устаревшим. Если под тем же ключом площадка прислала другую цену, сторону или количество, нужна сверка.
+- Позиция и остатки берутся из полного снимка площадки, включая операции вне стратегии. После `Fill` освежаем снимок из подтверждённого обновления потока или через `get_exposure`. Объём сделки повторно к снимку не прибавляем. Если известно, что снимок старше уже принятого исполнения, сохраняем `stale` до сверки.
+- `get_exposure` с `max_age_s` возвращает `fresh` для достаточно свежего подтверждённого снимка, `stale` при обрыве, сбое обновления или превышении возраста, `unavailable` до первого снимка. Устаревший снимок сохраняет последние известные числа.
+
+**Пример.** Покупка `0.019 ETH` исполнена частями `0.010` и `0.009 ETH`. В истории две записи `Fill`, у заявки `filled_quantity=0.019`, статус — `filled`. Если после переподключения REST вернёт эти же сделки, повторных записей и двойного изменения позиции не будет.
 
 ## 5. DEX и Hyperledger
 
@@ -360,7 +430,7 @@ result = trading.place_order(
 
 ## 6. Приёмка нового биржевого клиента
 
-1. Один и тот же вызов `TradingService.place_order` работает на новой площадке без изменений в стратегии; неподдерживаемые типы и неверный шаг отклоняются до отправки.
+1. Один и тот же вызов `TradingService.submit` выставляет и отменяет заявки на новой площадке без изменений в стратегии. Неподдерживаемые типы и неверный шаг отклоняются до отправки.
 2. Частичные исполнения, полное исполнение и отмена остатка дают одинаковые статусы и количества при повторе событий и после переподключения.
 3. Таймаут после принятия заявки и повтор с тем же `client_order_id` не создают второй ордер.
 4. При обрыве WebSocket REST/RPC продолжает обслуживать команды и опрос. После переподключения поднимаем снимок и пропущенные исполнения; недоступная позиция не превращается в нулевую. Аккаунты и ноги hedge-позиции не смешиваются.
